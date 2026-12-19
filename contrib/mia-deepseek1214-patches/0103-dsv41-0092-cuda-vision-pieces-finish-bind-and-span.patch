@@ -1,0 +1,135 @@
+From: crescit <crescit@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:00:00 +0000
+Subject: [PATCH] dsv41: 0092 CUDA vision pieces finish bind and image spanEnd
+
+Metal #7164/#7173 class fix for CUDA TF_DSV41_PREFILL_PIECES=1:
+bind SlotVision through finishPrompt, and do not cut image spans in sched.
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, images: []const api.Image = &.{} };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -79,7 +79,7 @@
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -15,6 +15,18 @@
+     return end;
+ }
+ 
++/// A step's end, moved past an image span it would cut (Metal #7173 / lane_steps.spanEnd).
++pub fn spanEnd(images: []const ImageSpan, end: u64) u64 {
++    var e = end;
++    for (images) |im| if (e > im.at and e < im.at + im.tokens) {
++        e = im.at + im.tokens;
++    };
++    return e;
++}
++
++/// One image's exclusive token span in the prompt (api.Image.at / .tokens).
++pub const ImageSpan = struct { at: u64, tokens: u64 };
++
+ /// The last grid point strictly before a prompt's end.
+ pub fn snapshotPoint(n: u64) u64 {
+     return if (n > 0) (n - 1) / grid * grid else 0;
+@@ -228,7 +240,7 @@
+ }
+ 
+ /// A queued request as the planner sees it (`key`: the host's handle for it).
+-pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64 };
++pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, images: []const ImageSpan = &.{} };
+ 
+ /// The session store's side of an admission (sessions_gpu.zig on the GPU path; the host gate's store in the test).
+ pub const Store = struct {
+@@ -276,6 +288,8 @@
+     price: ?Price = null,
+     /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
+     damaged: bool = false,
++    /// prompt image spans (owned; freed in ended)
++    images: []const ImageSpan = &.{},
+ };
+ 
+ /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
+@@ -338,6 +352,7 @@
+     }
+ 
+     pub fn deinit(p: *Planner) void {
++        for (p.seqs.items) |x| if (x.images.len > 0) p.gpa.free(x.images);
+         p.seqs.deinit(p.gpa);
+         p.mem_since.deinit(p.gpa);
+     }
+@@ -414,7 +429,9 @@
+         r.longs += @intFromBool(long);
+         if (price) |pr| r.owed += pr.total();
+         r.admitted += 1;
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price });
++        const imgs = try p.gpa.dupe(ImageSpan, job.images);
++        errdefer p.gpa.free(imgs);
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price, .images = imgs });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+@@ -480,7 +497,7 @@
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+-            const end = pieceEnd(x.done, target, budget, grid);
++            const end = @min(target, spanEnd(x.images, pieceEnd(x.done, target, budget, grid)));
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+@@ -516,6 +533,7 @@
+     pub fn ended(p: *Planner, key: usize) void {
+         _ = p.mem_since.remove(key);
+         for (p.seqs.items, 0..) |x, i| if (x.key == key) {
++            if (x.images.len > 0) p.gpa.free(x.images);
+             _ = p.seqs.orderedRemove(i);
+             return;
+         };
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -91,7 +91,11 @@
+         h.cur = ask;
+         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
+         const before = h.p.counts;
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
++        var spans_buf: [50]sched.ImageSpan = undefined;
++        const n_spans = @min(ask.images.len, spans_buf.len);
++        for (ask.images[0..n_spans], spans_buf[0..n_spans]) |im, *sp| sp.* = .{ .at = im.at, .tokens = im.tokens };
++        // spans_buf lives for this admit call; Planner copies the slice into Seq (same lifetime as ask.images on the job).
++        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .images = spans_buf[0..n_spans] }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -377,6 +377,11 @@
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
+         defer t.clearSlotVision(slot);
++        // Metal #7173 useImages: CED finishPrompt needs this slot's vision rows (0096 staged them in begin).
++        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| {
++            t.f.vision = &sv.vrows;
++        };
++        defer t.f.vision = null;
+         const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
